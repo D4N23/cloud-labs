@@ -1,0 +1,18 @@
+{
+  "projects": {
+    "default-service": {
+      "path": "../default-service",
+      "git": {
+        "deployBranch": "main"
+      },
+      "deploy": {
+        "type": "container",
+        "namespace": "applications",
+        "deployment": "default-service",
+        "container": "default-service",
+        "image": "localhost:5001/default-service",
+        "dockerfile": "Dockerfile"
+      }
+    }
+  }
+}

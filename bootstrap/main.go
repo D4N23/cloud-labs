@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -31,17 +32,15 @@ type commandRunner struct {
 func (r commandRunner) Run(ctx context.Context, name string, args ...string) (string, error) {
 	fmt.Fprintf(r.out, "$ %s %s\n", name, strings.Join(args, " "))
 	cmd := exec.CommandContext(ctx, name, args...)
-	output, err := cmd.CombinedOutput()
-	if len(output) > 0 {
-		fmt.Fprint(r.out, string(output))
-		if output[len(output)-1] != '\n' {
-			fmt.Fprintln(r.out)
-		}
-	}
+	var output bytes.Buffer
+	stream := io.MultiWriter(r.out, &output)
+	cmd.Stdout = stream
+	cmd.Stderr = stream
+	err := cmd.Run()
 	if err != nil {
-		return string(output), fmt.Errorf("%s: %w", name, err)
+		return output.String(), fmt.Errorf("%s: %w", name, err)
 	}
-	return string(output), nil
+	return output.String(), nil
 }
 
 type app struct {
@@ -71,6 +70,7 @@ func execute(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	rootFlag := flags.String("root", "", "diretório raiz do repositório")
+	configFlag := flags.String("config", "", "arquivo de configuração dos projetos")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -88,7 +88,7 @@ func execute(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	if args[0] == "down" {
 		return a.down(ctx)
 	}
-	if args[0] != "up" {
+	if args[0] != "up" && args[0] != "deploy" {
 		printUsage(stderr)
 		return fmt.Errorf("comando desconhecido %q", args[0])
 	}
@@ -98,14 +98,22 @@ func execute(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		return err
 	}
 	a.root = root
+	if args[0] == "deploy" {
+		if flags.NArg() != 1 {
+			return errors.New("uso: cloud-labs deploy [--config ARQUIVO] <project>")
+		}
+		return a.deploy(ctx, flags.Arg(0), *configFlag)
+	}
 	return a.up(ctx)
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, "Uso: cloud-labs <up|check|down> [--root DIRETÓRIO]")
+	fmt.Fprintln(w, "Uso: cloud-labs <up|check|down|deploy> [opções]")
 	fmt.Fprintln(w, "  up     cria ou atualiza toda a plataforma local")
 	fmt.Fprintln(w, "  check  valida as dependências locais")
 	fmt.Fprintln(w, "  down   remove o cluster Kind e o registry local")
+	fmt.Fprintln(w, "  deploy executa o pipeline de um projeto configurado")
+	fmt.Fprintln(w, "\nDeploy: cloud-labs deploy [--root DIRETÓRIO] [--config ARQUIVO] <project>")
 }
 
 func findRoot(explicit string) (string, error) {
