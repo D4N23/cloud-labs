@@ -1,0 +1,77 @@
+fullnameOverride: opentelemetry-collector
+
+mode: deployment
+
+replicaCount: 1
+
+image:
+  repository: otel/opentelemetry-collector-k8s
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+
+  limits:
+    cpu: 250m
+    memory: 256Mi
+
+config:
+  receivers:
+    jaeger: null
+    prometheus: null
+    zipkin: null
+
+    otlp:
+      protocols:
+        grpc:
+          endpoint: 0.0.0.0:4317
+
+        http:
+          endpoint: 0.0.0.0:4318
+
+  processors:
+    memory_limiter:
+      check_interval: 5s
+      limit_percentage: 80
+      spike_limit_percentage: 25
+
+    batch: {}
+
+  exporters:
+    debug: null
+
+    otlp/jaeger:
+      endpoint: jaeger.monitoring.svc.cluster.local:4317
+
+      tls:
+        insecure: true
+
+  service:
+    pipelines:
+      traces:
+        receivers:
+          - otlp
+
+        processors:
+          - memory_limiter
+          - batch
+
+        exporters:
+          - otlp/jaeger
+
+      metrics: null
+      logs: null
+
+ports:
+  jaeger-compact:
+    enabled: false
+
+  jaeger-thrift:
+    enabled: false
+
+  jaeger-grpc:
+    enabled: false
+
+  zipkin:
+    enabled: false

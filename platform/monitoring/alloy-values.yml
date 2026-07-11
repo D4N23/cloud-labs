@@ -1,0 +1,16 @@
+cluster:
+  name: cloudlabs
+
+destinations:
+  loki:
+    type: loki
+    url: http://loki-gateway.monitoring.svc.cluster.local/loki/api/v1/push
+
+podLogsViaLoki:
+  enabled: true
+
+collectors:
+  alloy-logs:
+    presets:
+      - filesystem-log-reader
+      - daemonset

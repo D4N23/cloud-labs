@@ -1,0 +1,12 @@
+meshConfig:
+  enableTracing: true
+
+  defaultConfig:
+    tracing: {}
+
+  extensionProviders:
+    - name: otel-tracing
+
+      opentelemetry:
+        service: opentelemetry-collector.monitoring.svc.cluster.local
+        port: 4317

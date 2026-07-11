@@ -1,0 +1,20 @@
+gateway:
+  proxy:
+    type: ClusterIP
+
+    http:
+      enabled: true
+      servicePort: 80
+      containerPort: 8000
+
+    tls:
+      enabled: false
+
+  admin:
+    enabled: true
+    type: ClusterIP
+
+controller:
+  ingressController:
+    ingressClass: kong
+    createIngressClass: true

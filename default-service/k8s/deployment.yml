@@ -1,0 +1,50 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: default-service
+  namespace: applications
+  labels:
+    app: default-service
+spec:
+  replicas: 2
+
+  selector:
+    matchLabels:
+      app: default-service
+
+  template:
+    metadata:
+      labels:
+        app: default-service
+
+    spec:
+      containers:
+        - name: default-service
+          image: localhost:5001/default-service:v1
+          imagePullPolicy: Always
+
+          ports:
+            - name: http
+              containerPort: 8080
+
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
