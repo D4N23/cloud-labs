@@ -14,11 +14,13 @@ import (
 )
 
 const (
-	clusterName  = "cloudlabs"
-	registryName = "cloudlabs-registry"
-	registryPort = "5001"
-	istioVersion = "1.30.2"
-	gatewayAPI   = "https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.5.1/experimental-install.yaml"
+	clusterName            = "cloudlabs"
+	registryName           = "cloudlabs-registry"
+	registryPort           = "5001"
+	istioVersion           = "1.30.2"
+	gatewayAPI             = "https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.5.1/experimental-install.yaml"
+	defaultServiceRoot     = "default-apps/containers/default-service"
+	defaultFrontendProject = "default-frontend"
 )
 
 type runner interface {
@@ -142,7 +144,7 @@ func validateRoot(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	required := []string{"platform/kind/cloudlabs.yml", "platform/gateway/values.yml", "default-service/Dockerfile"}
+	required := []string{"platform/kind/cloudlabs.yml", "platform/gateway/values.yml", "platform/storage/seaweedfs.yml", "pipeline/main.go"}
 	for _, name := range required {
 		if _, err := os.Stat(filepath.Join(abs, name)); err != nil {
 			return "", fmt.Errorf("raiz inválida: %s não encontrado", name)

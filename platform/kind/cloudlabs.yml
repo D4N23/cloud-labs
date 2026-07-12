@@ -26,6 +26,11 @@ nodes:
       listenAddress: "127.0.0.1"
       protocol: TCP
 
+    - containerPort: 30333
+      hostPort: 8333
+      listenAddress: "127.0.0.1"
+      protocol: TCP
+
 - role: worker
 
 - role: worker

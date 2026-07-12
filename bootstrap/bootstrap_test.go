@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -23,6 +26,12 @@ type fakeRunner struct {
 type fakeResponse struct {
 	output string
 	err    error
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
 }
 
 func (r *fakeRunner) Run(_ context.Context, name string, args ...string) (string, error) {
@@ -83,6 +92,51 @@ func TestHelmDoesNotWait(t *testing.T) {
 	}
 }
 
+func TestUpIncludesDefaultFrontendDeployment(t *testing.T) {
+	a := app{}
+	steps := a.upSteps()
+	if len(steps) == 0 {
+		t.Fatal("up must define bootstrap steps")
+	}
+	if got := steps[len(steps)-1].name; got != "Publicando default-frontend" {
+		t.Fatalf("last up step = %q, want default frontend deployment", got)
+	}
+	for _, step := range steps {
+		if step.name == "Instalando SeaweedFS" {
+			return
+		}
+	}
+	t.Fatal("up must install SeaweedFS before publishing the default frontend")
+}
+
+func TestBuildDefaultStaticArtifactUsesDockerTarget(t *testing.T) {
+	runner := &fakeRunner{}
+	a := app{run: runner, out: io.Discard}
+	current := &deployment{
+		name:        "default-frontend",
+		projectPath: "/cloud-labs/default-apps/frontend",
+		config: projectConfig{Deploy: deployConfig{
+			Type:           deployTypeStatic,
+			Dockerfile:     "Dockerfile",
+			ArtifactTarget: "artifact",
+		}},
+	}
+
+	if err := a.buildDefaultStaticArtifact(context.Background(), current); err != nil {
+		t.Fatalf("buildDefaultStaticArtifact returned an error: %v", err)
+	}
+	if len(runner.commands) != 1 {
+		t.Fatalf("commands = %#v", runner.commands)
+	}
+	want := []string{"build", "--target", "artifact", "--file", "/cloud-labs/default-apps/frontend/Dockerfile", "--tag", "cloud-labs/default-frontend:artifact", "/cloud-labs/default-apps/frontend"}
+	if !reflect.DeepEqual(runner.commands[0].args, want) {
+		t.Fatalf("docker args = %#v, want %#v", runner.commands[0].args, want)
+	}
+	if current.loadedImage != "cloud-labs/default-frontend:artifact" {
+		t.Fatalf("loaded image = %q", current.loadedImage)
+	}
+}
+
 func TestLoadedImageReference(t *testing.T) {
 	tests := []struct {
 		output string
@@ -110,7 +164,7 @@ func TestRunDaggerBuildsLoadsAndTagsImage(t *testing.T) {
 	}}
 	a := app{root: "/cloud-labs", run: runner, out: io.Discard}
 	current := &deployment{
-		config:     projectConfig{Deploy: deployConfig{Dockerfile: "Dockerfile"}},
+		config:     projectConfig{Deploy: deployConfig{Type: deployTypeContainer, Dockerfile: "Dockerfile"}},
 		projectRel: "service",
 		worktree:   "/tmp/worktree",
 		tempRoot:   "/tmp/deploy",
@@ -129,9 +183,241 @@ func TestRunDaggerBuildsLoadsAndTagsImage(t *testing.T) {
 	}
 }
 
+func TestRunDaggerBuildsStaticArtifactTarget(t *testing.T) {
+	runner := &fakeRunner{responses: []fakeResponse{
+		{},
+		{output: "Loaded image: example:latest\n"},
+	}}
+	a := app{root: "/cloud-labs", run: runner, out: io.Discard}
+	current := &deployment{
+		config: projectConfig{Deploy: deployConfig{
+			Type:           deployTypeStatic,
+			Dockerfile:     "Dockerfile",
+			ArtifactTarget: "artifact",
+		}},
+		projectRel: "frontend",
+		worktree:   "/tmp/worktree",
+		tempRoot:   "/tmp/deploy",
+	}
+
+	if err := a.runDagger(context.Background(), current); err != nil {
+		t.Fatalf("runDagger returned an error: %v", err)
+	}
+	if len(runner.commands) != 2 {
+		t.Fatalf("commands = %#v", runner.commands)
+	}
+	foundTarget := false
+	for i, arg := range runner.commands[0].args {
+		if arg == "--target" {
+			foundTarget = i+1 < len(runner.commands[0].args) && runner.commands[0].args[i+1] == "artifact"
+		}
+	}
+	if !foundTarget {
+		t.Fatalf("dagger args = %#v, expected --target artifact", runner.commands[0].args)
+	}
+	if current.loadedImage != "example:latest" {
+		t.Fatalf("loaded image = %q, want %q", current.loadedImage, "example:latest")
+	}
+}
+
+func TestEnsureProjectSourceCopiesMissingDirectoryIntoWorktree(t *testing.T) {
+	source := t.TempDir()
+	nested := filepath.Join(source, "default-apps", "frontend")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nested, "index.html"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	current := &deployment{
+		projectPath: nested,
+		worktree:    filepath.Join(t.TempDir(), "worktree"),
+		projectRel:  filepath.Join("default-apps", "frontend"),
+	}
+	a := app{out: io.Discard}
+
+	if err := os.MkdirAll(current.worktree, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.ensureProjectSource(context.Background(), current); err != nil {
+		t.Fatalf("ensureProjectSource returned an error: %v", err)
+	}
+	content, err := os.ReadFile(filepath.Join(current.worktree, "default-apps", "frontend", "index.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "hello" {
+		t.Fatalf("copied content = %q, want %q", string(content), "hello")
+	}
+}
+
+func TestExtractStaticArtifactCopiesAndCleansContainer(t *testing.T) {
+	runner := &fakeRunner{responses: []fakeResponse{{output: "container-id\n"}, {}, {}}}
+	a := app{run: runner, out: io.Discard}
+	current := &deployment{
+		loadedImage: "example:latest",
+		tempRoot:    t.TempDir(),
+		artifactDir: filepath.Join(t.TempDir(), "artifact"),
+	}
+
+	if err := a.extractStaticArtifact(context.Background(), current); err != nil {
+		t.Fatalf("extractStaticArtifact returned an error: %v", err)
+	}
+	if len(runner.commands) != 3 {
+		t.Fatalf("commands = %#v", runner.commands)
+	}
+	if runner.commands[1].name != "docker" || runner.commands[1].args[0] != "cp" {
+		t.Fatalf("expected docker cp command, got %#v", runner.commands[1])
+	}
+}
+
+func TestPublishStaticArtifactUsesLocalS3Requests(t *testing.T) {
+	var calls []struct {
+		method string
+		path   string
+		query  string
+		mime   string
+		auth   string
+		body   string
+	}
+	oldClient := s3HTTPClient
+	s3HTTPClient = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		payload, _ := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		calls = append(calls, struct {
+			method string
+			path   string
+			query  string
+			mime   string
+			auth   string
+			body   string
+		}{method: r.Method, path: r.URL.Path, query: r.URL.RawQuery, mime: r.Header.Get("Content-Type"), auth: r.Header.Get("Authorization"), body: string(payload)})
+		status := http.StatusOK
+		switch {
+		case r.Method == http.MethodHead && r.URL.Path == "/default-frontend":
+			status = http.StatusNotFound
+		case r.Method == http.MethodPut && r.URL.Path == "/default-frontend" && r.URL.RawQuery == "policy=":
+			status = http.StatusOK
+		case r.Method == http.MethodPut && r.URL.Path == "/default-frontend":
+			status = http.StatusCreated
+		case r.Method == http.MethodPut && r.URL.Path == "/default-frontend/index.html":
+			status = http.StatusOK
+		}
+		return &http.Response{
+			StatusCode: status,
+			Status:     http.StatusText(status),
+			Body:       io.NopCloser(strings.NewReader("")),
+			Header:     make(http.Header),
+			Request:    r,
+		}, nil
+	})}
+	t.Cleanup(func() { s3HTTPClient = oldClient })
+
+	artifactDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(artifactDir, "index.html"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLOUD_LABS_S3_ENDPOINT", "http://example.invalid")
+	t.Setenv("CLOUD_LABS_S3_ACCESS_KEY_ID", "test-key")
+	t.Setenv("CLOUD_LABS_S3_SECRET_ACCESS_KEY", "test-secret")
+	t.Setenv("CLOUD_LABS_S3_REGION", "us-east-1")
+
+	a := app{out: io.Discard}
+	current := &deployment{
+		artifactDir: artifactDir,
+		config: projectConfig{Deploy: deployConfig{
+			Type: deployTypeStatic,
+			Storage: storageConfig{
+				Type:   storageTypeS3,
+				Bucket: "default-frontend",
+			},
+		}},
+	}
+
+	if err := a.publishStaticArtifact(context.Background(), current); err != nil {
+		t.Fatalf("publishStaticArtifact returned an error: %v", err)
+	}
+	if len(calls) != 4 {
+		t.Fatalf("calls = %#v", calls)
+	}
+	if calls[0].method != http.MethodHead || calls[0].path != "/default-frontend" {
+		t.Fatalf("first call = %#v, want HEAD /default-frontend", calls[0])
+	}
+	if calls[1].method != http.MethodPut || calls[1].path != "/default-frontend" {
+		t.Fatalf("second call = %#v, want PUT /default-frontend", calls[1])
+	}
+	if calls[2].method != http.MethodPut || calls[2].path != "/default-frontend" || calls[2].query != "policy=" {
+		t.Fatalf("third call = %#v, want PUT /default-frontend?policy=", calls[2])
+	}
+	var policy map[string]any
+	if err := json.Unmarshal([]byte(calls[2].body), &policy); err != nil {
+		t.Fatalf("public policy is not valid JSON: %v", err)
+	}
+	if calls[3].method != http.MethodPut || calls[3].path != "/default-frontend/index.html" || calls[3].mime != "text/html; charset=utf-8" || calls[3].body != "hello" {
+		t.Fatalf("fourth call = %#v, want PUT /default-frontend/index.html with hello", calls[3])
+	}
+	if !strings.Contains(calls[3].auth, "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date") {
+		t.Fatalf("object upload does not sign Content-Type: %q", calls[3].auth)
+	}
+}
+
+func TestStaticContentType(t *testing.T) {
+	tests := map[string]string{
+		"assets/app.js":      "text/javascript; charset=utf-8",
+		"assets/app.css":     "text/css; charset=utf-8",
+		"assets/module.wasm": "application/wasm",
+		"asset.unknown":      "application/octet-stream",
+	}
+	for key, want := range tests {
+		if got := staticContentType(key); got != want {
+			t.Errorf("staticContentType(%q) = %q, want %q", key, got, want)
+		}
+	}
+}
+
+func TestExposeStaticSiteAppliesManifestWithTraefikIngress(t *testing.T) {
+	runner := &fakeRunner{}
+	a := app{run: runner, out: io.Discard}
+	current := &deployment{
+		name:     "default-frontend",
+		tempRoot: t.TempDir(),
+		config: projectConfig{Deploy: deployConfig{
+			Type: deployTypeStatic,
+			Storage: storageConfig{
+				Bucket: "default-frontend",
+			},
+			Exposure: exposureConfig{
+				Host: "default-frontend.localhost",
+				Path: "/",
+			},
+		}},
+	}
+
+	if err := a.exposeStaticSite(context.Background(), current); err != nil {
+		t.Fatalf("exposeStaticSite returned an error: %v", err)
+	}
+	if len(runner.commands) != 1 {
+		t.Fatalf("commands = %#v", runner.commands)
+	}
+	args := runner.commands[0].args
+	if !reflect.DeepEqual(args[:3], []string{"apply", "-f", args[2]}) {
+		t.Fatalf("unexpected kubectl args: %#v", args)
+	}
+	content, err := os.ReadFile(args[2])
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	manifest := string(content)
+	for _, expected := range []string{"default-frontend.localhost", "traefik.io/v1alpha1", "kind: Middleware", "kind: IngressRoute", "replacePathRegex", "seaweedfs"} {
+		if !strings.Contains(manifest, expected) {
+			t.Fatalf("manifest missing %q:\n%s", expected, manifest)
+		}
+	}
+}
+
 func TestFindRootFromChildDirectory(t *testing.T) {
 	root := t.TempDir()
-	for _, name := range []string{"platform/kind/cloudlabs.yml", "platform/gateway/values.yml", "default-service/Dockerfile"} {
+	for _, name := range []string{"platform/kind/cloudlabs.yml", "platform/gateway/values.yml", "platform/storage/seaweedfs.yml", "pipeline/main.go"} {
 		path := filepath.Join(root, filepath.FromSlash(name))
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
@@ -159,5 +445,26 @@ func TestFindRootFromChildDirectory(t *testing.T) {
 	}
 	if got != root {
 		t.Fatalf("findRoot() = %q, want %q", got, root)
+	}
+}
+
+func TestResolveStaticStorageRuntimeConfigDefaultsToLocalhostAndSeaweedFSCreds(t *testing.T) {
+	t.Setenv("CLOUD_LABS_S3_ENDPOINT", "")
+	t.Setenv("CLOUD_LABS_S3_ACCESS_KEY_ID", "")
+	t.Setenv("CLOUD_LABS_S3_SECRET_ACCESS_KEY", "")
+	t.Setenv("CLOUD_LABS_S3_REGION", "")
+
+	runtime, err := resolveStaticStorageRuntimeConfig(storageConfig{})
+	if err != nil {
+		t.Fatalf("resolveStaticStorageRuntimeConfig returned an error: %v", err)
+	}
+	if runtime.Endpoint != "http://localhost:8333" {
+		t.Fatalf("endpoint = %q, want localhost default", runtime.Endpoint)
+	}
+	if runtime.AccessKeyID != "admin" {
+		t.Fatalf("accessKeyID = %q, want SeaweedFS default", runtime.AccessKeyID)
+	}
+	if runtime.SecretAccessKey != "admin123" {
+		t.Fatalf("secretAccessKey = %q, want SeaweedFS default", runtime.SecretAccessKey)
 	}
 }

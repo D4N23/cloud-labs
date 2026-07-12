@@ -1,7 +1,7 @@
 {
   "projects": {
     "default-service": {
-      "path": "../default-service",
+      "path": "../default-apps/containers/default-service",
       "git": {
         "deployBranch": "main"
       },
@@ -12,6 +12,24 @@
         "container": "default-service",
         "image": "localhost:5001/default-service",
         "dockerfile": "Dockerfile"
+      }
+    },
+    "default-frontend": {
+      "path": "../default-apps/frontend",
+      "git": {
+        "deployBranch": "main"
+      },
+      "deploy": {
+        "type": "static",
+        "dockerfile": "Dockerfile",
+        "artifactTarget": "artifact",
+        "storage": {
+          "type": "s3",
+          "bucket": "default-frontend"
+        },
+        "exposure": {
+          "host": "default-frontend.localhost"
+        }
       }
     }
   }

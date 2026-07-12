@@ -6,7 +6,7 @@ Plataforma Kubernetes local e reutilizável, baseada em Kind, para validar o flu
 Client -> Traefik -> Kong -> Istio Ambient/Waypoint -> Service -> Pod
 ```
 
-O bootstrap instala o cluster, gateway, mesh e stack de observabilidade usando os manifests e values mantidos em `platform/`.
+O bootstrap instala o cluster, gateway, mesh, storage e stack de observabilidade usando os manifests e values mantidos em `platform/`. Os diretórios em `default-apps/` são apenas aplicações de exemplo para testar o contrato.
 
 ## Pré-requisitos
 
@@ -14,7 +14,7 @@ O bootstrap instala o cluster, gateway, mesh e stack de observabilidade usando o
 - Kind
 - kubectl
 - Helm
-- Dagger CLI para executar `cloud-labs deploy`
+- Git e Dagger CLI para executar `cloud-labs deploy` em projetos externos
 - Go 1.26 ou superior para executar a partir do código-fonte
 
 Valide o ambiente sem alterar o cluster:
@@ -29,7 +29,7 @@ go run ./bootstrap check
 go run ./bootstrap up
 ```
 
-O comando é idempotente: execuções posteriores atualizam os releases Helm, reaplicam os manifests e publicam uma nova imagem `localhost:5001/default-service:v1`.
+O comando é idempotente: execuções posteriores atualizam os releases Helm, reaplicam os manifests, publicam uma nova imagem `localhost:5001/default-service:v1` e republicam o frontend padrão no SeaweedFS.
 
 Também é possível compilar um binário:
 
@@ -41,19 +41,32 @@ go build -o cloud-labs ./bootstrap
 Ao concluir, os serviços ficam disponíveis diretamente no host, sem `port-forward`:
 
 - API: `http://api.localhost/health`
+- Frontend: `http://default-frontend.localhost`
 - Grafana: `http://grafana.localhost`
 - Prometheus: `http://prometheus.localhost`
 - Jaeger: `http://jaeger.localhost`
 - Traefik: `http://traefik.localhost/dashboard/`
+- SeaweedFS S3: `http://localhost:8333`
+- SeaweedFS File UI: `http://seaweedfs-files.localhost`
+- SeaweedFS Admin UI: `http://seaweedfs-admin.localhost`
 
 Os endereços `*.localhost` são resolvidos pelo próprio sistema para `127.0.0.1`. O Kind publica as portas somente na interface local da máquina.
+Os buckets usados por projetos `static` recebem apenas permissão de leitura anônima, necessária para o Traefik servir seus arquivos; no laboratório local isso continua limitado à máquina anfitriã.
+
+Para consultar a senha inicial do Grafana:
+
+```bash
+kubectl get secret -n monitoring monitoring-grafana \
+  -o jsonpath='{.data.admin-password}' | base64 -d
+```
 
 ## Deploy local com Dagger
 
-O MVP de CI/CD executa aplicações containerizadas a partir da branch configurada, sem trocar a branch ou alterar o working tree do desenvolvedor:
+O MVP de CI/CD executa aplicações containerizadas e estáticas a partir da branch configurada, sem trocar a branch ou alterar o working tree do desenvolvedor:
 
 ```bash
 go run ./bootstrap deploy default-service
+go run ./bootstrap deploy default-frontend
 ```
 
 Ou, usando o binário compilado:
@@ -67,12 +80,14 @@ O fluxo:
 1. resolve a branch configurada para um SHA;
 2. cria um Git worktree temporário em modo detached;
 3. executa o Dockerfile com Dagger;
-4. carrega e publica `localhost:5001/<projeto>:<short-sha>`;
-5. atualiza a imagem do Deployment;
-6. valida o rollout por no máximo 90 segundos;
-7. remove o worktree mesmo em caso de erro.
+4. publica a imagem no registry local ou envia o artefato para um object store S3-compatible;
+5. atualiza o Deployment quando o projeto é do tipo `container`;
+6. expõe o frontend via Traefik quando o projeto é do tipo `static`;
+7. valida o rollout por no máximo 90 segundos quando o projeto é do tipo `container`;
+8. remove o worktree mesmo em caso de erro.
 
 Os projetos são declarados em `deploy/projects.json`. Consulte [doc/deploy.md](doc/deploy.md) para registrar aplicações externas.
+Os caminhos apontados em `path` podem ser absolutos ou relativos ao arquivo de configuração, então qualquer aplicação em qualquer diretório continua válida.
 
 ## Remover o ambiente
 
@@ -88,5 +103,8 @@ Esse comando remove o cluster `cloudlabs` e o container `cloudlabs-registry`. As
 - `deploy/`: configuração dos projetos implantáveis
 - `pipeline/`: módulo Dagger reutilizável baseado em Dockerfile
 - `platform/`: manifests e values Helm desacoplados das aplicações
-- `default-service/`: aplicação descartável usada para validar a plataforma
+- `platform/storage/`: SeaweedFS local exposto no `up`
+- `default-apps/containers/default-service/`: aplicação descartável usada para validar a plataforma
+- `default-apps/frontend/`: frontend React mínimo para deploy estático
+- `default-frontend.localhost`: host padrão do frontend estático de exemplo
 - `doc/`: documentação complementar

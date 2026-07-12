@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -39,12 +40,26 @@ func (a app) check(ctx context.Context) error {
 }
 
 func (a app) up(ctx context.Context) error {
+	if err := a.runSteps(ctx, a.upSteps()); err != nil {
+		return err
+	}
+	fmt.Fprintln(a.out, "\nCloud Labs está pronto.")
+	fmt.Fprintln(a.out, "API: http://api.localhost/health")
+	fmt.Fprintln(a.out, "Frontend: http://default-frontend.localhost")
+	fmt.Fprintln(a.out, "SeaweedFS S3: http://localhost:8333")
+	fmt.Fprintln(a.out, "SeaweedFS Files: http://seaweedfs-files.localhost")
+	fmt.Fprintln(a.out, "SeaweedFS Admin: http://seaweedfs-admin.localhost")
+	return nil
+}
+
+func (a app) upSteps() []step {
 	steps := []step{
 		{"Validando dependências", a.check},
 		{"Criando registry local", a.ensureRegistry},
 		{"Criando cluster Kind", a.ensureCluster},
 		{"Conectando registry à rede Kind", a.connectRegistry},
 		{"Criando namespaces", a.ensureNamespaces},
+		{"Instalando SeaweedFS", a.installSeaweedFS},
 		{"Configurando repositórios Helm", a.configureHelm},
 		{"Instalando Traefik", a.installTraefik},
 		{"Instalando Kong", a.installKong},
@@ -54,13 +69,9 @@ func (a app) up(ctx context.Context) error {
 		{"Aplicando Waypoint e configurações da mesh", a.configureMesh},
 		{"Instalando Jaeger e OpenTelemetry Collector", a.installTracing},
 		{"Buildando e instalando default-service", a.installDefaultService},
+		{"Publicando default-frontend", a.installDefaultFrontend},
 	}
-	if err := a.runSteps(ctx, steps); err != nil {
-		return err
-	}
-	fmt.Fprintln(a.out, "\nCloud Labs está pronto.")
-	fmt.Fprintln(a.out, "API: http://api.localhost/health")
-	return nil
+	return steps
 }
 
 func (a app) ensureRegistry(ctx context.Context) error {
@@ -109,7 +120,7 @@ func (a app) connectRegistry(ctx context.Context) error {
 }
 
 func (a app) ensureNamespaces(ctx context.Context) error {
-	for _, namespace := range []string{"platform", "gateway", "monitoring", "istio-system", "applications"} {
+	for _, namespace := range []string{"platform", "gateway", "monitoring", "istio-system", "applications", "storage"} {
 		if _, err := a.run.Run(ctx, "kubectl", "get", "namespace", namespace); err == nil {
 			continue
 		}
@@ -221,22 +232,48 @@ func (a app) installTracing(ctx context.Context) error {
 	return a.apply(ctx, "platform/monitoring/traefik-ingress.yml")
 }
 
+func (a app) installSeaweedFS(ctx context.Context) error {
+	return a.apply(ctx, "platform/storage/seaweedfs.yml")
+}
+
 func (a app) installDefaultService(ctx context.Context) error {
 	image := "localhost:" + registryPort + "/default-service:v1"
-	if _, err := a.run.Run(ctx, "docker", "build", "-t", image, a.path("default-service")); err != nil {
+	if _, err := a.run.Run(ctx, "docker", "build", "-t", image, a.path(defaultServiceRoot)); err != nil {
 		return err
 	}
 	if _, err := a.run.Run(ctx, "docker", "push", image); err != nil {
 		return err
 	}
 	if err := a.apply(ctx,
-		"default-service/k8s/service.yml",
-		"default-service/k8s/deployment.yml",
-		"default-service/k8s/ingress.yml",
+		filepath.Join(defaultServiceRoot, "k8s", "service.yml"),
+		filepath.Join(defaultServiceRoot, "k8s", "deployment.yml"),
+		filepath.Join(defaultServiceRoot, "k8s", "ingress.yml"),
 	); err != nil {
 		return err
 	}
 	return nil
+}
+
+func (a app) installDefaultFrontend(ctx context.Context) error {
+	current, err := a.loadDefaultStaticDeployment(defaultFrontendProject)
+	if err != nil {
+		return err
+	}
+	tempRoot, err := os.MkdirTemp("", "cloud-labs-"+safeName(current.name)+"-")
+	if err != nil {
+		return err
+	}
+	current.tempRoot = tempRoot
+	current.artifactDir = filepath.Join(tempRoot, "artifact")
+	defer os.RemoveAll(tempRoot)
+
+	steps := []step{
+		{"Buildando artefato estático", func(ctx context.Context) error { return a.buildDefaultStaticArtifact(ctx, current) }},
+		{"Extraindo artefato estático", func(ctx context.Context) error { return a.extractStaticArtifact(ctx, current) }},
+		{"Publicando artefato no object store", func(ctx context.Context) error { return a.publishStaticArtifact(ctx, current) }},
+		{"Expondo frontend via Traefik", func(ctx context.Context) error { return a.exposeStaticSite(ctx, current) }},
+	}
+	return a.runSteps(ctx, steps)
 }
 
 func (a app) down(ctx context.Context) error {
