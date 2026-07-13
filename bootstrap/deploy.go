@@ -64,15 +64,20 @@ type gitConfig struct {
 }
 
 type deployConfig struct {
-	Type           string         `json:"type"`
-	Namespace      string         `json:"namespace,omitempty"`
-	Deployment     string         `json:"deployment,omitempty"`
-	Container      string         `json:"container,omitempty"`
-	Image          string         `json:"image,omitempty"`
-	Dockerfile     string         `json:"dockerfile,omitempty"`
-	ArtifactTarget string         `json:"artifactTarget,omitempty"`
-	Storage        storageConfig  `json:"storage,omitempty"`
-	Exposure       exposureConfig `json:"exposure,omitempty"`
+	Type           string            `json:"type"`
+	Namespace      string            `json:"namespace,omitempty"`
+	Deployment     string            `json:"deployment,omitempty"`
+	Container      string            `json:"container,omitempty"`
+	Image          string            `json:"image,omitempty"`
+	Dockerfile     string            `json:"dockerfile,omitempty"`
+	ArtifactTarget string            `json:"artifactTarget,omitempty"`
+	Contract       apiContractConfig `json:"contract,omitempty"`
+	Storage        storageConfig     `json:"storage,omitempty"`
+	Exposure       exposureConfig    `json:"exposure,omitempty"`
+}
+
+type apiContractConfig struct {
+	OpenAPI string `json:"openapi,omitempty"`
 }
 
 type storageConfig struct {
@@ -86,6 +91,8 @@ type storageConfig struct {
 type exposureConfig struct {
 	Host           string `json:"host,omitempty"`
 	Path           string `json:"path,omitempty"`
+	Service        string `json:"service,omitempty"`
+	ServicePort    int    `json:"servicePort,omitempty"`
 	ContainerImage string `json:"containerImage,omitempty"`
 }
 
@@ -102,6 +109,7 @@ type deployment struct {
 	tempRoot    string
 	worktree    string
 	artifactDir string
+	apiContract *apiContract
 	added       bool
 }
 
@@ -136,13 +144,18 @@ func (a app) deploy(ctx context.Context, projectName, configPath string) (return
 
 	steps := []step{
 		{"Criando Git worktree isolado", func(ctx context.Context) error { return a.createWorktree(ctx, current) }},
-		{"Buildando com Dagger", func(ctx context.Context) error { return a.runDagger(ctx, current) }},
 	}
+	if current.config.Deploy.Type == deployTypeContainer {
+		steps = append(steps, step{"Validando contrato OpenAPI", func(ctx context.Context) error { return a.loadAPIContract(current) }})
+	}
+	steps = append(steps, step{"Buildando com Dagger", func(ctx context.Context) error { return a.runDagger(ctx, current) }})
 	if current.config.Deploy.Type == deployTypeContainer {
 		steps = append(steps,
 			step{"Publicando imagem no registry local", func(ctx context.Context) error { return a.publishImage(ctx, current) }},
 			step{"Atualizando Deployment Kubernetes", func(ctx context.Context) error { return a.updateDeployment(ctx, current) }},
 			step{"Validando rollout", func(ctx context.Context) error { return a.validateRollout(ctx, current) }},
+			step{"Provisionando rotas no Kong", func(ctx context.Context) error { return a.provisionAPIRoutes(ctx, current) }},
+			step{"Validando health da API", func(ctx context.Context) error { return a.validateAPIHealth(ctx, current) }},
 		)
 	}
 	if current.config.Deploy.Type == deployTypeStatic {
@@ -267,6 +280,33 @@ func (a app) loadDefaultStaticDeployment(projectName string) (*deployment, error
 	}, nil
 }
 
+func (a app) loadDefaultContainerDeployment(projectName string) (*deployment, error) {
+	configPath := a.path(filepath.FromSlash(defaultProjectsConfig))
+	config, err := readProjectsConfig(configPath)
+	if err != nil {
+		return nil, err
+	}
+	project, found := config.Projects[projectName]
+	if !found {
+		return nil, fmt.Errorf("projeto padrão %q não encontrado em %s", projectName, configPath)
+	}
+	if err := validateProject(projectName, project); err != nil {
+		return nil, err
+	}
+	if project.Deploy.Type != deployTypeContainer {
+		return nil, fmt.Errorf("projeto padrão %q deve usar deploy.type %q", projectName, deployTypeContainer)
+	}
+	projectPath, err := resolveProjectPath(filepath.Dir(configPath), project.Path)
+	if err != nil {
+		return nil, err
+	}
+	return &deployment{
+		name:        projectName,
+		config:      project,
+		projectPath: projectPath,
+	}, nil
+}
+
 func readProjectsConfig(path string) (projectsConfig, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -311,6 +351,15 @@ func validateProject(name string, project projectConfig) error {
 		}
 		if !strings.HasPrefix(project.Deploy.Image, "localhost:"+registryPort+"/") {
 			return fmt.Errorf("imagem %q deve usar o registry local localhost:%s", project.Deploy.Image, registryPort)
+		}
+		if project.Deploy.Contract.OpenAPI == "" {
+			return fmt.Errorf("projeto %q deve definir contract.openapi", name)
+		}
+		if project.Deploy.Exposure.Host == "" || project.Deploy.Exposure.Service == "" || project.Deploy.Exposure.ServicePort <= 0 {
+			return fmt.Errorf("projeto %q deve definir exposure.host, exposure.service e exposure.servicePort", name)
+		}
+		if err := validateAPIConfig(project.Deploy); err != nil {
+			return fmt.Errorf("projeto %q: %w", name, err)
 		}
 	case deployTypeStatic:
 		if project.Deploy.ArtifactTarget == "" {

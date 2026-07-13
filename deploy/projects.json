@@ -11,7 +11,15 @@
         "deployment": "default-service",
         "container": "default-service",
         "image": "localhost:5001/default-service",
-        "dockerfile": "Dockerfile"
+        "dockerfile": "Dockerfile",
+        "contract": {
+          "openapi": "swagger.json"
+        },
+        "exposure": {
+          "host": "api.localhost",
+          "service": "default-service",
+          "servicePort": 80
+        }
       }
     },
     "default-frontend": {

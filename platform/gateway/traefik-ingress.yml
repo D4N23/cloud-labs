@@ -18,3 +18,14 @@ spec:
                 name: kong-gateway-proxy
                 port:
                   number: 80
+
+    - host: "*.api.localhost"
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: kong-gateway-proxy
+                port:
+                  number: 80

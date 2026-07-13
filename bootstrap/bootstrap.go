@@ -59,9 +59,9 @@ func (a app) upSteps() []step {
 		{"Criando cluster Kind", a.ensureCluster},
 		{"Conectando registry à rede Kind", a.connectRegistry},
 		{"Criando namespaces", a.ensureNamespaces},
-		{"Instalando SeaweedFS", a.installSeaweedFS},
 		{"Configurando repositórios Helm", a.configureHelm},
 		{"Instalando Traefik", a.installTraefik},
+		{"Instalando SeaweedFS", a.installSeaweedFS},
 		{"Instalando Kong", a.installKong},
 		{"Instalando Prometheus e Grafana", a.installMonitoring},
 		{"Instalando Loki e Alloy", a.installLogs},
@@ -237,6 +237,20 @@ func (a app) installSeaweedFS(ctx context.Context) error {
 }
 
 func (a app) installDefaultService(ctx context.Context) error {
+	current, err := a.loadDefaultContainerDeployment("default-service")
+	if err != nil {
+		return err
+	}
+	tempRoot, err := os.MkdirTemp("", "cloud-labs-"+safeName(current.name)+"-")
+	if err != nil {
+		return err
+	}
+	current.tempRoot = tempRoot
+	defer os.RemoveAll(tempRoot)
+	if err := a.loadAPIContract(current); err != nil {
+		return err
+	}
+
 	image := "localhost:" + registryPort + "/default-service:v1"
 	if _, err := a.run.Run(ctx, "docker", "build", "-t", image, a.path(defaultServiceRoot)); err != nil {
 		return err
@@ -247,11 +261,19 @@ func (a app) installDefaultService(ctx context.Context) error {
 	if err := a.apply(ctx,
 		filepath.Join(defaultServiceRoot, "k8s", "service.yml"),
 		filepath.Join(defaultServiceRoot, "k8s", "deployment.yml"),
-		filepath.Join(defaultServiceRoot, "k8s", "ingress.yml"),
 	); err != nil {
 		return err
 	}
-	return nil
+	if _, err := a.run.Run(ctx, "kubectl", "delete", "ingress", "default-service", "--namespace", "applications", "--ignore-not-found"); err != nil {
+		return err
+	}
+	if err := a.validateRollout(ctx, current); err != nil {
+		return err
+	}
+	if err := a.provisionAPIRoutes(ctx, current); err != nil {
+		return err
+	}
+	return a.validateAPIHealth(ctx, current)
 }
 
 func (a app) installDefaultFrontend(ctx context.Context) error {

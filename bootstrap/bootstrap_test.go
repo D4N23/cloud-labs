@@ -92,7 +92,7 @@ func TestHelmDoesNotWait(t *testing.T) {
 	}
 }
 
-func TestUpIncludesDefaultFrontendDeployment(t *testing.T) {
+func TestUpInstallsTraefikBeforeSeaweedFSAndFrontend(t *testing.T) {
 	a := app{}
 	steps := a.upSteps()
 	if len(steps) == 0 {
@@ -101,12 +101,21 @@ func TestUpIncludesDefaultFrontendDeployment(t *testing.T) {
 	if got := steps[len(steps)-1].name; got != "Publicando default-frontend" {
 		t.Fatalf("last up step = %q, want default frontend deployment", got)
 	}
-	for _, step := range steps {
-		if step.name == "Instalando SeaweedFS" {
-			return
+	indexes := map[string]int{}
+	for index, step := range steps {
+		indexes[step.name] = index
+	}
+	for _, name := range []string{"Instalando Traefik", "Instalando SeaweedFS", "Publicando default-frontend"} {
+		if _, found := indexes[name]; !found {
+			t.Fatalf("up step %q not found", name)
 		}
 	}
-	t.Fatal("up must install SeaweedFS before publishing the default frontend")
+	if indexes["Instalando Traefik"] >= indexes["Instalando SeaweedFS"] {
+		t.Fatal("up must install Traefik CRDs before applying the SeaweedFS IngressRoute")
+	}
+	if indexes["Instalando SeaweedFS"] >= indexes["Publicando default-frontend"] {
+		t.Fatal("up must install SeaweedFS before publishing the default frontend")
+	}
 }
 
 func TestBuildDefaultStaticArtifactUsesDockerTarget(t *testing.T) {
@@ -466,5 +475,145 @@ func TestResolveStaticStorageRuntimeConfigDefaultsToLocalhostAndSeaweedFSCreds(t
 	}
 	if runtime.SecretAccessKey != "admin123" {
 		t.Fatalf("secretAccessKey = %q, want SeaweedFS default", runtime.SecretAccessKey)
+	}
+}
+
+func TestReadAPIContractRequiresPublicHealthAndExtractsMethods(t *testing.T) {
+	contractPath := filepath.Join(t.TempDir(), "swagger.json")
+	content := `{
+  "openapi": "3.0.3",
+  "info": {"title": "Customers", "version": "1.0.0"},
+  "paths": {
+    "/health": {"get": {"responses": {"200": {"description": "ok"}}}},
+    "/customers/{id}": {
+      "get": {"responses": {"200": {"description": "ok"}}},
+      "delete": {"x-cloud-labs-expose": false, "responses": {"204": {"description": "removed"}}}
+    }
+  }
+}`
+	if err := os.WriteFile(contractPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	contract, err := readAPIContract(contractPath)
+	if err != nil {
+		t.Fatalf("readAPIContract returned an error: %v", err)
+	}
+	if len(contract.Routes) != 2 {
+		t.Fatalf("routes = %#v, want 2", contract.Routes)
+	}
+	if got := contract.Routes[0]; got.Path != "/customers/{id}" || !reflect.DeepEqual(got.Methods, []string{"GET"}) {
+		t.Fatalf("first route = %#v", got)
+	}
+}
+
+func TestReadAPIContractRejectsMissingHealth(t *testing.T) {
+	contractPath := filepath.Join(t.TempDir(), "swagger.json")
+	content := `{
+  "openapi": "3.1.0",
+  "info": {"title": "Customers", "version": "1.0.0"},
+  "paths": {
+    "/customers": {"get": {"responses": {"200": {"description": "ok"}}}}
+  }
+}`
+	if err := os.WriteFile(contractPath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := readAPIContract(contractPath)
+	if err == nil || !strings.Contains(err.Error(), "GET /health") {
+		t.Fatalf("error = %v, want mandatory health error", err)
+	}
+}
+
+func TestRenderAPIRoutesManifestUsesKongMethodsAndRegexPaths(t *testing.T) {
+	current := &deployment{
+		name: "customers",
+		config: projectConfig{Deploy: deployConfig{
+			Namespace: "applications",
+			Exposure: exposureConfig{
+				Host:        "customers.api.localhost",
+				Service:     "customers",
+				ServicePort: 80,
+			},
+		}},
+		apiContract: &apiContract{Routes: []apiRoute{
+			{Path: "/health", Methods: []string{"GET"}},
+			{Path: "/customers/{id}", Methods: []string{"GET", "DELETE"}},
+		}},
+	}
+
+	manifest, names, err := renderAPIRoutesManifest(current)
+	if err != nil {
+		t.Fatalf("renderAPIRoutesManifest returned an error: %v", err)
+	}
+	if len(names) != 2 {
+		t.Fatalf("desired names = %#v, want 2", names)
+	}
+	text := string(manifest)
+	for _, expected := range []string{
+		`"konghq.com/methods": "GET,DELETE"`,
+		`"path": "/~^/customers/[^/]+$"`,
+		`"pathType": "ImplementationSpecific"`,
+		`"host": "customers.api.localhost"`,
+	} {
+		if !strings.Contains(text, expected) {
+			t.Fatalf("manifest missing %q:\n%s", expected, text)
+		}
+	}
+}
+
+func TestProvisionAPIRoutesAppliesBeforeRemovingStaleRoutes(t *testing.T) {
+	runner := &fakeRunner{responses: []fakeResponse{
+		{},
+		{output: "customers-route-old\n"},
+		{},
+	}}
+	a := app{run: runner, out: io.Discard}
+	current := &deployment{
+		name:     "customers",
+		tempRoot: t.TempDir(),
+		config: projectConfig{Deploy: deployConfig{
+			Namespace: "applications",
+			Exposure:  exposureConfig{Host: "customers.api.localhost", Service: "customers", ServicePort: 80},
+		}},
+		apiContract: &apiContract{Routes: []apiRoute{{Path: "/health", Methods: []string{"GET"}}}},
+	}
+
+	if err := a.provisionAPIRoutes(context.Background(), current); err != nil {
+		t.Fatalf("provisionAPIRoutes returned an error: %v", err)
+	}
+	if len(runner.commands) != 3 {
+		t.Fatalf("commands = %#v", runner.commands)
+	}
+	if !reflect.DeepEqual(runner.commands[0].args[:2], []string{"apply", "-f"}) {
+		t.Fatalf("first command = %#v, want kubectl apply", runner.commands[0])
+	}
+	if runner.commands[2].args[0] != "delete" || runner.commands[2].args[2] != "customers-route-old" {
+		t.Fatalf("stale route command = %#v", runner.commands[2])
+	}
+}
+
+func TestValidateAPIHealthRequiresHTTP200(t *testing.T) {
+	oldClient := apiHealthHTTPClient
+	var requestedURL string
+	apiHealthHTTPClient = &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		requestedURL = r.URL.String()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"status":"UP"}`)),
+			Header:     make(http.Header),
+			Request:    r,
+		}, nil
+	})}
+	t.Cleanup(func() { apiHealthHTTPClient = oldClient })
+
+	a := app{out: io.Discard}
+	current := &deployment{config: projectConfig{Deploy: deployConfig{Exposure: exposureConfig{Host: "customers.api.localhost"}}}}
+	if err := a.validateAPIHealth(context.Background(), current); err != nil {
+		t.Fatalf("validateAPIHealth returned an error: %v", err)
+	}
+	if requestedURL != "http://customers.api.localhost/health" {
+		t.Fatalf("requested URL = %q", requestedURL)
 	}
 }

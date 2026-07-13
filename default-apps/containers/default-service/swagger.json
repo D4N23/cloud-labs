@@ -1,0 +1,33 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Default Service API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "summary": "Retorna o estado operacional da aplicação",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Aplicação saudável"
+          }
+        }
+      }
+    },
+    "/defaults": {
+      "post": {
+        "summary": "Lista os valores de exemplo",
+        "responses": {
+          "200": {
+            "description": "Resposta de exemplo"
+          },
+          "405": {
+            "description": "Método não permitido"
+          }
+        }
+      }
+    }
+  }
+}

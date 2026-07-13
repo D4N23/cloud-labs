@@ -79,15 +79,32 @@ O fluxo:
 
 1. resolve a branch configurada para um SHA;
 2. cria um Git worktree temporário em modo detached;
-3. executa o Dockerfile com Dagger;
-4. publica a imagem no registry local ou envia o artefato para um object store S3-compatible;
-5. atualiza o Deployment quando o projeto é do tipo `container`;
-6. expõe o frontend via Traefik quando o projeto é do tipo `static`;
-7. valida o rollout por no máximo 90 segundos quando o projeto é do tipo `container`;
-8. remove o worktree mesmo em caso de erro.
+3. valida o `swagger.json` e o contrato obrigatório `GET /health` para APIs;
+4. executa o Dockerfile com Dagger;
+5. publica a imagem no registry local ou envia o artefato para um object store S3-compatible;
+6. atualiza o Deployment e aguarda o rollout quando o projeto é do tipo `container`;
+7. cria ou atualiza no Kong as rotas públicas declaradas no OpenAPI;
+8. valida `GET /health` pelo caminho externo completo;
+9. expõe o frontend via Traefik quando o projeto é do tipo `static`;
+10. remove o worktree mesmo em caso de erro.
 
 Os projetos são declarados em `deploy/projects.json`. Consulte [doc/deploy.md](doc/deploy.md) para registrar aplicações externas.
 Os caminhos apontados em `path` podem ser absolutos ou relativos ao arquivo de configuração, então qualquer aplicação em qualquer diretório continua válida.
+
+### Contrato de uma API
+
+Uma aplicação `container` precisa fornecer um Dockerfile e um documento OpenAPI
+3.0/3.1 em `swagger.json`. O contrato deve declarar `GET /health` público, sem
+autenticação, com resposta `200`. Esse endpoint também deve ser usado nas probes
+de readiness e liveness do Deployment.
+
+Antes do primeiro deploy, o namespace, o Deployment e o Service precisam existir.
+O Ingress não é escrito pela aplicação: o bootstrap lê o `swagger.json` e reconcilia
+as rotas e métodos no Kong. Cada API deve usar um host exclusivo como
+`orders.api.localhost`; `api.localhost` permanece reservado ao exemplo padrão.
+
+Veja o passo a passo completo e os manifests copiáveis em
+[doc/container-api-tutorial.md](doc/container-api-tutorial.md).
 
 ## Remover o ambiente
 
